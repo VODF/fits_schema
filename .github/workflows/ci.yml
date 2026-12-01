@@ -107,9 +107,6 @@ jobs:
             coverage.xml
             sonar_env
 
-      - uses: codecov/codecov-action@v7.1.1
-        if: contains(matrix.extra-args, 'codecov')
-
   docs:
     runs-on: ubuntu-latest
     steps:
