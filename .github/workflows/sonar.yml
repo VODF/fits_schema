@@ -1,12 +1,11 @@
-# This workflow is triggered by the completion of our CI workflow
-# It then checks out the pull request repository / branch, runs the
-# sonar scanner, downloads the coverage report and uploads the report
-# to the sonarqube server. This is necessary as forks don't have access
-# to secrets and SONAR_TOKEN is required to upload reports.
-#
-# Adapted from https://github.com/medplum/medplum/
-
+# The default-branch workflow consumes coverage from the completed CI run.
+# See https://github.com/cta-observatory/ctapipe/blob/main/.github/workflows/sonar.yml
 name: Sonar
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
 
 on:
   workflow_run:
@@ -19,76 +18,105 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event.workflow_run.conclusion == 'success'
     steps:
-      - name: 'Download code coverage'
-        uses: actions/github-script@v8
+      - name: Prepare Sonar analysis from CI results
+        id: analysis
+        uses: actions/github-script@v9.0.0
         with:
           script: |
-            let allArtifacts = await github.rest.actions.listWorkflowRunArtifacts({
-               owner: context.repo.owner,
-               repo: context.repo.repo,
-               run_id: context.payload.workflow_run.id,
+            const { execFileSync } = require('node:child_process');
+            const { writeFileSync } = require('node:fs');
+            const { join } = require('node:path');
+            const { workflow_run: run } = context.payload;
+            const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+              ...context.repo,
+              run_id: run.id,
+              name: 'coverage-report',
             });
-            let matchArtifact = allArtifacts.data.artifacts.filter((artifact) => {
-              return artifact.name == "coverage-report"
-            })[0];
-            let download = await github.rest.actions.downloadArtifact({
-               owner: context.repo.owner,
-               repo: context.repo.repo,
-               artifact_id: matchArtifact.id,
-               archive_format: 'zip',
+            const artifact = artifacts.find(({ expired }) => !expired);
+            if (!artifact) {
+              core.notice('No coverage report was uploaded by this CI run.');
+              return;
+            }
+
+            const { data: archive } = await github.rest.actions.downloadArtifact({
+              ...context.repo,
+              artifact_id: artifact.id,
+              archive_format: 'zip',
             });
-            let fs = require('fs');
-            fs.writeFileSync(`${process.env.GITHUB_WORKSPACE}/coverage-report.zip`, Buffer.from(download.data));
+            const archivePath = join(process.env.RUNNER_TEMP, 'coverage-report.zip');
+            writeFileSync(archivePath, Buffer.from(archive));
 
-      - name: 'Unzip code coverage'
-        run: unzip coverage-report.zip -d $HOME/coverage
+            let revision = run.head_sha;
+            let configRef = revision;
+            const properties = [];
+            if (run.event === 'pull_request') {
+              const metadata = execFileSync('unzip', ['-p', archivePath, 'sonar_env'], { encoding: 'utf8' });
+              const number = metadata.match(/^PR_NUMBER=([1-9][0-9]*)$/m)?.[1];
+              const testedRevision = metadata.match(/^CHECKOUT_SHA=([0-9a-f]+)$/m)?.[1];
+              if (!number) {
+                throw new Error('The CI coverage report is missing its pull request number.');
+              }
+              const { data: pr } = await github.rest.pulls.get({
+                ...context.repo,
+                pull_number: Number(number),
+              });
+              if (pr.state !== 'open' || pr.head.sha !== run.head_sha ||
+                  pr.head.repo?.id !== run.head_repository?.id || !pr.merge_commit_sha ||
+                  (testedRevision && testedRevision !== pr.merge_commit_sha)) {
+                core.notice('The pull request no longer matches this CI run.');
+                return;
+              }
 
-      - name: Set environment
-        run: |
-          cat $HOME/coverage/sonar_env >> "$GITHUB_ENV"
-          cat $HOME/coverage/sonar_env
+              // The scanner expands property placeholders, including references to environment variables.
+              for (const ref of [pr.head.ref, pr.base.ref]) {
+                if (/\$\{[\w.]+\}|[\\\r\n]/.test(ref)) {
+                  throw new Error('The pull request ref cannot be used as a scanner property.');
+                }
+              }
+              revision = pr.merge_commit_sha;
+              configRef = context.sha;
+              properties.push(
+                `sonar.scm.revision=${pr.head.sha}`,
+                `sonar.pullrequest.key=${number}`,
+                `sonar.pullrequest.branch=${pr.head.ref}`,
+                `sonar.pullrequest.base=${pr.base.ref}`,
+              );
+            }
 
-      - name: Checkout branch or tag
-        uses: actions/checkout@v5
-        if: github.event.workflow_run.event != 'pull_request'
+            const { data: config } = await github.rest.repos.getContent({
+              ...context.repo,
+              path: 'sonar-project.properties',
+              ref: configRef,
+            });
+            const settings = Buffer.from(config.content, 'base64').toString('utf8');
+            writeFileSync(
+              join(process.env.RUNNER_TEMP, 'sonar-project.properties'),
+              [settings, ...properties, ''].join('\n'),
+            );
+            core.setOutput('revision', revision);
+
+      - name: Extract coverage report
+        if: steps.analysis.outputs.revision != ''
+        run: unzip -p "$RUNNER_TEMP/coverage-report.zip" coverage.xml > "$RUNNER_TEMP/sonar-coverage.xml"
+
+      - name: Checkout source for analysis
+        if: steps.analysis.outputs.revision != ''
+        uses: actions/checkout@v7.0.1
         with:
-          repository: ${{ github.event.workflow_run.head_repository.full_name }}
-          ref: ${{ github.event.workflow_run.head_branch }}
+          ref: ${{ steps.analysis.outputs.revision }}
           fetch-depth: 0
-          clean: false
+          allow-unsafe-pr-checkout: ${{ github.event.workflow_run.event == 'pull_request' }}
+          persist-credentials: false
 
-      - name: Checkout Pull Request merge result
-        uses: actions/checkout@v5
-        if: github.event.workflow_run.event == 'pull_request'
-        with:
-          ref: refs/pull/${{ env.PR_NUMBER }}/merge
-          fetch-depth: 0
-          clean: false
-
-      - name: Check artifact
-        run: |
-          cp -r $HOME/coverage .
-          ls -l coverage
-          cat coverage/coverage.xml
-
-      - name: Sonarqube Scan Branch
-        if: github.event.workflow_run.event != 'pull_request'
-        uses: SonarSource/sonarqube-scan-action@v6
+      - name: Run SonarQube analysis
+        if: steps.analysis.outputs.revision != ''
+        uses: SonarSource/sonarqube-scan-action@v8.5.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: https://sonar-ctao.zeuthen.desy.de
-
-      - name: Sonarqube Scan PR
-        if: github.event.workflow_run.event == 'pull_request'
-        uses: SonarSource/sonarqube-scan-action@v6
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
-          SONAR_HOST_URL: https://sonar-ctao.zeuthen.desy.de
         with:
-          args: >
-            -Dsonar.scm.revision=${{ github.event.workflow_run.head_sha }}
-            -Dsonar.pullrequest.key=${{ env.PR_NUMBER }}
-            -Dsonar.pullrequest.branch=${{ env.SOURCE_BRANCH }}
-            -Dsonar.pullrequest.base=${{ env.TARGET_BRANCH }}
+          args: >-
+            -Dproject.settings="${{ runner.temp }}/sonar-project.properties"
+            -Dsonar.python.coverage.reportPaths="${{ runner.temp }}/sonar-coverage.xml"
+            -Dsonar.working.directory="${{ runner.temp }}/sonar-work"

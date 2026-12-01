@@ -12,7 +12,7 @@ authors = [
     {name = "Karl Kosack", email="karl.kosack@cea.fr"},
 ]
 
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "numpy",
     "astropy >=6",
